@@ -1,7 +1,7 @@
 [plugin]
 id = "com.mpt.progress"
 name = "Millennium Progress Tracker"
-version = "0.5.2"
+version = "0.7.1"
 author = "MPT"
 description = "Desktop Steam game progress tracking"
 [backend]

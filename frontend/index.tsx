@@ -9,6 +9,7 @@ const libraryClasses = {
   GameList: '_1e6tjguQEHdYIehM9aRmO5',
   GameListHomeAndSearch: '_2TKEazUUS3TlniZfpc8OOe',
   LibraryHome: '_3Sb2o_mQ30IDRh0C72QUUu',
+  LibraryHomeWhatsNew: 'rvYRfhjWoi57GShuRcAwP',
   AppDetailsRoot: '_3fp5y6tdU77MdrCQZt_aS9',
   TopCapsule: 'NZMJ6g2iVnFsOOp-lDmIP',
 };
@@ -35,7 +36,15 @@ function libraryDocument(): Document | undefined {
 }
 type Entry = {status:string; name:string; updated:string};
 const priorities = ['Unset', 'Low', 'Normal', 'High'];
-type Plan = { name: string; priority: string; after: string; skipped: boolean };
+type RoadmapGoal = 'story' | 'achievements';
+type Plan = { name: string; priority: string; after: string; skipped: boolean; position?: number; goal?: RoadmapGoal };
+let roadmap: HTMLElement | undefined;
+let roadmapSignature = '';
+const achievementProgress = new Map<string, { earned: number; total: number } | null>();
+const goalLabel = { story: 'Finish the story', achievements: '100% achievements' };
+function queuePosition(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 9999;
+}
 const plansKey = '_plans';
 let plans: Record<string, Plan> = {};
 let editing: { id: string; name: string } | undefined;
@@ -91,6 +100,7 @@ function waitingFor(id: string): string {
 
 function choosePlan(id: string, name: string) {
   closeMenu();
+  suggestionReview = undefined;
   editing = { id, name };
   panel!.hidden = false;
   refresh();
@@ -113,6 +123,30 @@ function renderPlanEditor() {
     tier.append(option);
   }
   tier.value = plan?.priority || 'Unset';
+  const position = el('input');
+  position.type = 'number';
+  position.min = '1';
+  position.max = '9999';
+  position.placeholder = 'Next available position';
+  position.value = plan?.position ? String(plan.position) : '';
+  const include = el('input');
+  include.type = 'checkbox';
+  include.checked = queuePosition(plan?.position);
+  const includeLabel = el('label');
+  includeLabel.append(include, el('span', 'Show on Play Roadmap'));
+  const useRoadmap = () => {
+    position.disabled = !include.checked;
+    goal.disabled = !include.checked;
+  };
+  include.onchange = useRoadmap;
+  const goal = el('select');
+  for (const value of ['story', 'achievements'] as const) {
+    const option = el('option', goalLabel[value]);
+    option.value = value;
+    goal.append(option);
+  }
+  goal.value = plan?.goal || 'story';
+  useRoadmap();
   const prerequisite = el('input');
   prerequisite.placeholder = 'Search your Library or enter an App ID';
   prerequisite.setAttribute('aria-label', prerequisite.placeholder);
@@ -195,8 +229,16 @@ function renderPlanEditor() {
         }
         visited.add(previous);
       }
-      if (tier.value !== 'Unset' || after) {
-        current[id] = { name, priority: tier.value, after, skipped: !!after && skip.checked };
+      const lastPosition = Object.entries(current).reduce((last, [otherId, other]) =>
+        otherId !== id && queuePosition(other?.position) ? Math.max(last, other.position) : last, 0);
+      const slot = include.checked ? Number(position.value.trim() || lastPosition + 1) : undefined;
+      if (slot !== undefined && !queuePosition(slot)) {
+        error.textContent = 'Enter a roadmap position from 1 to 9999.';
+        return;
+      }
+      if (tier.value !== 'Unset' || after || slot) {
+        current[id] = { name, priority: tier.value, after, skipped: !!after && skip.checked,
+          ...(slot ? { position: slot, goal: goal.value as RoadmapGoal } : {}) };
       } else {
         delete current[id];
       }
@@ -206,6 +248,7 @@ function renderPlanEditor() {
       loadProgress(saved);
       storageError = '';
       editing = undefined;
+      refreshRoadmap();
       refresh();
     } catch {
       error.textContent = 'The game plan could not be saved.';
@@ -217,11 +260,15 @@ function renderPlanEditor() {
   priorityLabel.append(el('span', 'Priority'), tier);
   const controls = el('div');
   controls.className = 'mpt-plan-fields';
-  controls.append(priorityLabel, playAfter);
+  const positionLabel = el('label');
+  positionLabel.append(el('span', 'Roadmap position'), position);
+  const targetLabel = el('label');
+  targetLabel.append(el('span', 'Roadmap goal'), goal);
+  controls.append(priorityLabel, playAfter, positionLabel, targetLabel);
   const actions = el('div');
   actions.className = 'mpt-actions';
   actions.append(cancel, save);
-  editor.append(controls, matches, skipLabel, error, actions);
+  editor.append(controls, matches, skipLabel, includeLabel, error, actions);
   panel!.append(editor);
 }
 
@@ -312,12 +359,111 @@ type NativeMenuComponent = (props: {
   children?: any;
 }) => any;
 
+type Suggestion = { status: string; reason: string };
+type SuggestionReview = {
+  id: string;
+  name: string;
+  previousStatus?: string;
+  suggestion?: Suggestion;
+  message: string;
+};
+let suggestionReview: SuggestionReview | undefined;
+
+function suggestFromStats(minutes: number | undefined, lastPlayed: number | undefined, achievements: { bAchieved: boolean }[], previous?: string): Suggestion | undefined {
+  if (achievements.length && achievements.every(achievement => achievement.bAchieved === true) && previous !== 'Mastered') {
+    return { status: 'Mastered', reason: `All ${achievements.length} Steam achievements unlocked.` };
+  }
+  if (previous && !['Backlog', 'Playing'].includes(previous)) return;
+  const inactivityThreshold = 365 * 24 * 60 * 60;
+  if (minutes !== undefined && minutes > 0 && lastPlayed !== undefined && lastPlayed > 0
+    && Math.floor(Date.now() / 1000) - lastPlayed >= inactivityThreshold) {
+    const date = new Date(lastPlayed * 1000).toLocaleDateString(undefined, { dateStyle: 'medium' });
+    return { status: 'Dropped', reason: `Last played ${date}. Steam shows at least 365 days of inactivity.` };
+  }
+  if (minutes !== undefined && minutes >= 30 && previous !== 'Playing') {
+    return { status: 'Playing', reason: `Steam has recorded ${minutes.toLocaleString()} minutes of playtime.` };
+  }
+  if (minutes === 0 && !previous && !achievements.some(achievement => achievement.bAchieved)) {
+    return { status: 'Backlog', reason: 'Steam has recorded zero minutes of playtime.' };
+  }
+}
+
+async function requestSuggestion(id: string, name: string) {
+  if (!panel) return;
+  closeMenu();
+  editing = undefined;
+  const review: SuggestionReview = { id, name, previousStatus: data[id]?.status, message: 'Checking Steam progress…' };
+  suggestionReview = review;
+  panel.hidden = false;
+  refresh();
+  positionTracker();
+
+  let minutes: number | undefined;
+  let lastPlayed: number | undefined;
+  let achievements: { bAchieved: boolean }[] = [];
+  try {
+    const overview = window.appStore?.GetAppOverviewByAppID(Number(id));
+    const total = overview?.minutes_playtime_forever;
+    if (typeof total === 'number' && Number.isFinite(total) && total >= 0) minutes = total;
+    const timestamp = overview?.rt_last_time_played;
+    if (typeof timestamp === 'number' && Number.isSafeInteger(timestamp) && timestamp > 0) lastPlayed = timestamp;
+  } catch {
+    // Some shortcuts do not have a Steam app overview.
+  }
+  try {
+    const response = await window.SteamClient?.Apps?.GetMyAchievementsForApp(id);
+    if (response?.result === 1 && Array.isArray(response.data?.rgAchievements)) achievements = response.data.rgAchievements;
+  } catch {
+    // Playtime can still provide a suggestion when achievement data is unavailable.
+  }
+  if (suggestionReview !== review) return;
+  review.suggestion = suggestFromStats(minutes, lastPlayed, achievements, review.previousStatus);
+  review.message = review.suggestion?.reason || 'Steam data does not suggest a different status for this game.';
+  refresh();
+  positionTracker();
+}
+
+function renderSuggestionReview() {
+  const review = suggestionReview;
+  if (!review || !panel) return;
+  const card = el('section');
+  card.className = 'mpt-plan';
+  card.append(el('strong', 'Suggested status for ' + review.name));
+  const message = el('div', review.message);
+  message.setAttribute('role', 'status');
+  card.append(message);
+  const actions = el('div');
+  actions.className = 'mpt-actions';
+  const dismiss = el('button', 'Dismiss');
+  dismiss.onclick = () => { suggestionReview = undefined; refresh(); };
+  actions.append(dismiss);
+  const suggestion = review.suggestion;
+  if (suggestion) {
+    const apply = el('button', 'Set ' + suggestion.status);
+    apply.className = 'mpt-primary';
+    apply.onclick = () => {
+      if (data[review.id]?.status !== review.previousStatus) {
+        review.message = 'The status changed. Request a new suggestion.';
+        review.suggestion = undefined;
+        refresh();
+        return;
+      }
+      suggestionReview = undefined;
+      setStatus(review.id, review.name, suggestion.status);
+    };
+    actions.append(apply);
+  }
+  card.append(actions);
+  panel.append(card);
+}
+
 function statusMenuItems(id: string, name: string, Item: NativeMenuComponent, Separator?: () => any) {
   const selected = data[id]?.status;
   return <>
     {statuses.map(status => <Item key={status} selected={selected === status}
       onSelected={() => setStatus(id, name, status)}>{selected === status ? '✓ ' + status : status}</Item>)}
     {Separator && <Separator />}
+    <Item onSelected={() => void requestSuggestion(id, name)}>Suggest status…</Item>
     <Item onSelected={() => choosePlan(id, name)}>Priority &amp; play order</Item>
     {selected && <Item onSelected={() => setStatus(id, name, '')}>Clear status</Item>}
   </>;
@@ -365,6 +511,9 @@ function choose(id: string, name: string, x: number, y: number, anchor?: HTMLEle
   }
   const separator = el('hr');
   menu.append(separator);
+  const suggest = el('button', 'Suggest status…');
+  suggest.onclick = () => void requestSuggestion(id, name);
+  menu.append(suggest);
   if (data[id]) {
     const clear = el('button', 'Clear status');
     clear.onclick = () => { setStatus(id, name, ''); closeMenu(); };
@@ -555,6 +704,108 @@ function positionTracker() {
   panel.style.top = top + 'px';
 }
 
+function roadmapComplete(id: string, plan: Plan) {
+  const status = data[id]?.status;
+  if (plan.goal !== 'achievements') return status === 'Completed' || status === 'Mastered';
+  const progress = achievementProgress.get(id);
+  return status === 'Mastered' || !!progress && progress.earned === progress.total;
+}
+
+function refreshRoadmap() {
+  const home = libraryElement(surface, 'LibraryHome');
+  const whatsNew = libraryElement(surface, 'LibraryHomeWhatsNew');
+  if (!home?.isConnected && !whatsNew?.isConnected) {
+    roadmap?.remove();
+    return;
+  }
+  const queue = Object.entries(plans).filter(([, plan]) => queuePosition(plan.position))
+    .sort(([a, first], [b, second]) => first.position! - second.position! || Number(a) - Number(b));
+  if (!roadmap) {
+    roadmap = el('section');
+    roadmap.className = 'mpt-roadmap';
+  }
+  if (whatsNew?.isConnected) {
+    if (roadmap.previousElementSibling !== whatsNew) {
+      whatsNew.insertAdjacentElement('afterend', roadmap);
+      console.info('[MPT] Play Roadmap mounted below What’s New');
+    }
+  } else if (home && roadmap.parentElement !== home) {
+    home.prepend(roadmap);
+    console.info('[MPT] Play Roadmap mounted on Library Home');
+  }
+  const signature = JSON.stringify(queue.map(([id, plan]) => [id, plan, data[id]?.status,
+    waitingFor(id), achievementProgress.get(id)]));
+  if (signature === roadmapSignature) return;
+  roadmapSignature = signature;
+  roadmap.replaceChildren(el('h2', 'Play Roadmap'));
+  if (!queue.length) {
+    roadmap.append(el('p', 'Set a roadmap position in any game’s Plan to start your queue.'));
+    return;
+  }
+  const current = queue.findIndex(([id, plan]) => !roadmapComplete(id, plan));
+  const shelf = el('ol');
+  shelf.className = 'mpt-roadmap-shelf';
+  queue.forEach(([id, plan], index) => {
+    const card = el('li');
+    const complete = roadmapComplete(id, plan);
+    const blocked = waitingFor(id);
+    const state = complete ? 'Done' : blocked ? 'Waiting for ' + gameName(blocked, data[blocked]?.name || plans[blocked]?.name)
+      : index === current ? (data[id]?.status === 'Playing' ? 'Playing now' : 'Current') : index === current + 1 ? 'Up next' : 'Later';
+    if (index === current) card.classList.add('mpt-roadmap-current');
+    const button = el('button');
+    button.className = 'mpt-roadmap-card';
+    const name = gameName(id, plan.name);
+    const art = el('div');
+    art.className = 'mpt-roadmap-art';
+    art.append(el('span', name));
+    const image = el('img');
+    image.alt = '';
+    image.loading = 'lazy';
+    image.onerror = () => {
+      image.onerror = () => image.remove();
+      image.src = 'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/' + id + '/header.jpg';
+    };
+    const app = window.appStore?.GetAppOverviewByAppID(Number(id));
+    const assets = window.appStore as typeof window.appStore & {
+      GetLandscapeImageURLForApp?: (item: NonNullable<typeof app>) => string;
+    };
+    image.src = (app && assets?.GetLandscapeImageURLForApp?.(app))
+      || 'https://steamloopback.host/assets/' + id + '/header.jpg';
+    art.append(image);
+    const caption = el('div');
+    caption.className = 'mpt-roadmap-caption';
+    caption.append(el('small', state), el('strong', name), el('span', goalLabel[plan.goal || 'story']));
+    const progress = achievementProgress.get(id);
+    if (plan.goal === 'achievements' && progress) caption.append(el('small', `${progress.earned} / ${progress.total} achievements`));
+    button.append(art, caption);
+    button.onclick = () => {
+      const bounds = button.getBoundingClientRect();
+      choose(id, name, bounds.left, bounds.bottom, button);
+    };
+    card.append(button);
+    shelf.append(card);
+  });
+  roadmap.append(shelf);
+  const candidate = queue[current];
+  if (candidate?.[1].goal === 'achievements' && !achievementProgress.has(candidate[0])) {
+    const id = candidate[0];
+    achievementProgress.set(id, null);
+    void (async () => {
+      try {
+        const response = await window.SteamClient?.Apps?.GetMyAchievementsForApp(id);
+        const achievements = response?.result === 1 && response.data?.rgAchievements;
+        if (Array.isArray(achievements) && achievements.length
+          && achievements.every(item => typeof item.bAchieved === 'boolean')) {
+          achievementProgress.set(id, { earned: achievements.filter(item => item.bAchieved).length, total: achievements.length });
+        }
+      } catch {
+        // The Mastered status still allows manual completion.
+      }
+      if (roadmap?.isConnected) refreshRoadmap();
+    })();
+  }
+}
+
 function scan(){
  const doc = libraryDocument();
  if (doc ? doc !== surface || !launcher?.isConnected : launcher !== null) {
@@ -675,7 +926,9 @@ function parseBackup(text: string): Backup {
     const row = value as Plan | null;
     if (!/^\d+$/.test(id) || !row || !priorities.includes(row.priority)
       || typeof row.name !== 'string' || typeof row.after !== 'string' || (row.after && !/^\d+$/.test(row.after))
-      || typeof row.skipped !== 'boolean') throw new Error('This backup contains an invalid play order.');
+      || typeof row.skipped !== 'boolean'
+      || (row.position !== undefined && !queuePosition(row.position))
+      || (row.goal !== undefined && row.goal !== 'story' && row.goal !== 'achievements')) throw new Error('This backup contains an invalid play order.');
   }
   return { format: backupFormat, version: 1, progress, plans: importedPlans };
 }
@@ -816,6 +1069,7 @@ function refresh() {
   panel.append(header);
   panel.setAttribute('aria-label', 'Progress Tracker');
   renderPlanEditor();
+  renderSuggestionReview();
   if (exportResult) {
     const report = el('p', 'Saved ' + exportResult.path.split(/[/\\]/).pop());
     report.setAttribute('role', 'status');
@@ -975,6 +1229,21 @@ function refresh() {
 }
 
 const trackerStyles = `
+  .mpt-roadmap { box-sizing: border-box; width: 100%; min-width: 0; margin: 0; padding: 8px 10px 16px; color: #dcdedf; font-family: inherit; }
+  .mpt-roadmap h2 { margin: 0 0 12px; color: inherit; font-family: inherit; font-size: 16px; font-weight: 400; line-height: 22px; }
+  .mpt-roadmap p { margin: 0; color: #a6abb3; font-size: 13px; }
+  .mpt-roadmap-shelf { display: flex; gap: 14px; overflow-x: auto; list-style: none; padding: 2px 0 6px; margin: 0; }
+  .mpt-roadmap-shelf li { flex: 0 0 clamp(146px, 24%, 254px); min-width: 0; }
+  .mpt-roadmap-card { width: 100%; height: 100%; display: flex; flex-direction: column; padding: 0; text-align: left; color: inherit; font: inherit; background: transparent; border: 0; border-radius: 0; cursor: pointer; }
+  .mpt-roadmap-card:hover .mpt-roadmap-art { filter: brightness(1.12); }
+  .mpt-roadmap-card:focus-visible { outline: 1px solid #dcdedf; outline-offset: -1px; }
+  .mpt-roadmap-art { display: grid; place-items: center; width: 100%; aspect-ratio: 460 / 215; position: relative; background: #202329; color: #c7c9ce; text-align: center; font-size: 13px; box-shadow: 0 2px 6px #0005; }
+  .mpt-roadmap-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .mpt-roadmap-caption { display: grid; padding: 7px 0 0; gap: 2px; font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }
+  .mpt-roadmap-caption strong { font-weight: 500; }
+  .mpt-roadmap-caption small, .mpt-roadmap-caption > span { color: #a6abb3; font-size: 12px; }
+  .mpt-roadmap-current .mpt-roadmap-caption small:first-child { color: #dcdedf; }
+
   #mpt-panel, .mpt-menu, #mpt-undo-notice {
     --mpt-surface: #172534;
     --mpt-inset: #101b28;
@@ -1166,6 +1435,9 @@ function mount() {
 }
 function detach() {
   closeMenu();
+  roadmap?.remove();
+  roadmap = undefined;
+  roadmapSignature = '';
   surface.removeEventListener('pointerdown', dismissMenu);
   surface.removeEventListener('keydown', dismissOnEscape);
   for (const [host, item] of decorated) {
